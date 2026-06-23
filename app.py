@@ -1,159 +1,139 @@
-import asyncio
-import sqlite3
 import os
-from telethon import TelegramClient
-from telethon.errors import FloodWaitError
-from telethon.network.connection import ConnectionTcpMTProxyRandomizedIntermediate
+import logging
+import sqlite3
+import asyncio
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
+from telethon import TelegramClient, events
+import time
 
-# ========== USER CONFIGURATION ==========
-API_ID = 39242275
-API_HASH = 'a66c4182aa03a47772a3f18064c31b0a'
-PHONE = '+989352200168'
+# ---------- تنظیمات ----------
+TOKEN = "8914900693:AAFI3C9ug4X7BH4tL5OoymTQMrTtqAw4asg"
+API_ID = 39242275  # از my.telegram.org بگیر
+API_HASH = "a66c4182aa03a47772a3f18064c31b0a"  # از my.telegram.org بگیر
+ADMIN_ID = 6747512673  # آیدی عددی خودت
 
-# ========== PROXY SETTINGS ==========
-# Set USE_PROXY = False if you are using a VPN (recommended)
-# Set USE_PROXY = True and provide valid MTProto proxy details if you don't have VPN
-USE_PROXY = False
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-# Only needed if USE_PROXY = True
-PROXY_SERVER = "example.com"
-PROXY_PORT = 443
-PROXY_SECRET = "your_secret_here"
-# ======================================
+# ---------- دیتابیس ----------
+conn = sqlite3.connect("downloads.db", check_same_thread=False)
+cursor = conn.cursor()
+cursor.execute("""
+CREATE TABLE IF NOT EXISTS downloaded (
+    file_id TEXT PRIMARY KEY,
+    file_name TEXT,
+    download_date DATETIME DEFAULT CURRENT_TIMESTAMP
+)
+""")
+conn.commit()
 
-DB_NAME = 'channels.db'
-DOWNLOAD_DIR = 'downloads'
-MAX_RETRIES = 5
-TIMEOUT = 90
+# ---------- توابع دیتابیس ----------
+def is_downloaded(file_id):
+    cursor.execute("SELECT * FROM downloaded WHERE file_id = ?", (file_id,))
+    return cursor.fetchone() is not None
 
-def init_db():
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS channels (
-        url TEXT PRIMARY KEY,
-        last_msg INTEGER DEFAULT 0
-    )''')
+def save_downloaded(file_id, file_name):
+    cursor.execute("INSERT INTO downloaded (file_id, file_name) VALUES (?, ?)", (file_id, file_name))
     conn.commit()
-    conn.close()
 
-def add_channel(url):
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute("INSERT OR IGNORE INTO channels (url) VALUES (?)", (url,))
-    conn.commit()
-    conn.close()
-    print(f"✅ Channel {url} added.")
+# ---------- کلاینت تلگرام (برای دانلود) ----------
+client = TelegramClient('session', API_ID, API_HASH)
 
-def list_channels():
-    conn = sqlite3.connect(DB_NAME)
-    c = conn.cursor()
-    c.execute("SELECT url, last_msg FROM channels")
-    rows = c.fetchall()
-    conn.close()
-    if not rows:
-        print("No channels found.")
-    for url, last in rows:
-        print(f"📢 {url} (Last message: {last})")
+# ---------- ربات تلگرام ----------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "🎵 **به ربات دانلودر موزیک خوش آمدی!**\n\n"
+        "لینک کانال یا گروه مورد نظر را بفرست تا تمام فایل‌های صوتی دانلود شوند.\n"
+        "مثال: `https://t.me/joinchat/...` یا `@channel_username`\n\n"
+        "برای دریافت لینک کانال، از بات **@username_to_id_bot** کمک بگیر.",
+        parse_mode="Markdown"
+    )
 
-async def create_client():
-    if USE_PROXY:
-        return TelegramClient(
-            'session', API_ID, API_HASH,
-            connection=ConnectionTcpMTProxyRandomizedIntermediate,
-            proxy=(PROXY_SERVER, PROXY_PORT, PROXY_SECRET),
-            timeout=TIMEOUT
-        )
-    else:
-        return TelegramClient('session', API_ID, API_HASH, timeout=TIMEOUT)
+async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    link = update.message.text.strip()
+    chat_id = update.message.chat_id
 
-async def connect_with_retry():
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            client = await create_client()
-            await client.start(PHONE)
-            print(f"✅ Connected (attempt {attempt})")
-            return client
-        except Exception as e:
-            print(f"⚠️ Attempt {attempt} failed: {e}")
-            if attempt < MAX_RETRIES:
-                await asyncio.sleep(5 * attempt)
-    print("❌ Cannot connect. Please check your VPN or proxy.")
-    return None
+    await update.message.reply_text("⏳ در حال اتصال به کانال... لطفاً صبر کن.")
 
-async def download_new(channel_url, last_msg):
-    client = await connect_with_retry()
-    if not client:
-        return last_msg
     try:
-        entity = await client.get_entity(channel_url)
-        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-        new_last = last_msg
-        count = 0
-        async for msg in client.iter_messages(entity, offset_id=last_msg):
-            if msg.id <= last_msg:
-                break
-            if msg.media:
+        # دریافت اطلاعات کانال
+        entity = await client.get_entity(link)
+        channel_title = entity.title
+
+        await update.message.reply_text(f"✅ به کانال **{channel_title}** متصل شدم.\nدر حال دریافت فایل‌ها...")
+
+        # دریافت تاریخچه پیام‌ها
+        total = 0
+        downloaded = 0
+        skipped = 0
+
+        async for message in client.iter_messages(entity, limit=5000):
+            if message.audio or message.voice or (message.document and message.document.mime_type and 'audio' in message.document.mime_type):
+                total += 1
+                file_id = str(message.id)
+
+                if is_downloaded(file_id):
+                    skipped += 1
+                    continue
+
                 try:
-                    path = await msg.download_media(file=DOWNLOAD_DIR)
-                    if path:
-                        count += 1
-                        print(f"🎵 Downloaded: {os.path.basename(path)}")
+                    # دانلود فایل
+                    file_name = f"{message.id}_{message.date.strftime('%Y%m%d')}.mp3"
+                    await client.download_media(message, file=os.path.join("downloads", file_name))
+                    save_downloaded(file_id, file_name)
+                    downloaded += 1
+
+                    # ارسال وضعیت هر ۱۰ فایل
+                    if downloaded % 10 == 0:
+                        await update.message.reply_text(f"📥 {downloaded} فایل دانلود شد...")
+
                 except Exception as e:
-                    print(f"⚠️ Download error for {msg.id}: {e}")
-            if msg.id > new_last:
-                new_last = msg.id
-        print(f"📊 From {channel_url}: {count} new file(s).")
-        conn = sqlite3.connect(DB_NAME)
-        c = conn.cursor()
-        c.execute("UPDATE channels SET last_msg = ? WHERE url = ?", (new_last, channel_url))
-        conn.commit()
-        conn.close()
-    except FloodWaitError as e:
-        print(f"⏳ Flood wait: {e.seconds} seconds. Sleeping...")
-        await asyncio.sleep(e.seconds)
-    except Exception as e:
-        print(f"❌ Error processing {channel_url}: {e}")
-    finally:
-        await client.disconnect()
-    return new_last
+                    logger.error(f"خطا در دانلود فایل {message.id}: {e}")
 
-async def main():
-    init_db()
-    while True:
-        print("\n--- Main Menu ---")
-        print("1. Add channel")
-        print("2. List channels")
-        print("3. Start download")
-        print("4. Exit")
-        choice = input("Choose: ").strip()
-        if choice == '1':
-            url = input("Channel link (e.g., https://t.me/username): ").strip()
-            add_channel(url)
-        elif choice == '2':
-            list_channels()
-        elif choice == '3':
-            conn = sqlite3.connect(DB_NAME)
-            c = conn.cursor()
-            c.execute("SELECT url, last_msg FROM channels")
-            channels = c.fetchall()
-            conn.close()
-            if not channels:
-                print("⚠️ No channels registered.")
-                continue
-            for url, last in channels:
-                print(f"\n🔍 Checking {url}")
-                await download_new(url, last)
-            print("✅ All channels processed.")
-        elif choice == '4':
-            print("👋 Goodbye.")
-            break
-        else:
-            print("❌ Invalid choice.")
+        # گزارش نهایی
+        report = (
+            f"✅ **دانلود کامل شد!**\n\n"
+            f"📊 **آمار:**\n"
+            f"کل فایل‌های صوتی: {total}\n"
+            f"دانلود جدید: {downloaded}\n"
+            f"تکراری (رد شده): {skipped}\n"
+            f"📁 مسیر ذخیره: `downloads/`"
+        )
+        await update.message.reply_text(report, parse_mode="Markdown")
 
-if __name__ == '__main__':
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\n🛑 Stopped by user.")
     except Exception as e:
-        print(f"❌ Unexpected error: {e}")
+        logger.error(f"خطا: {e}")
+        await update.message.reply_text(f"❌ خطا: لینک معتبر نیست یا کانال خصوصی است.\n{e}")
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    cursor.execute("SELECT COUNT(*) FROM downloaded")
+    count = cursor.fetchone()[0]
+    await update.message.reply_text(f"📊 تعداد فایل‌های دانلود شده: {count}")
+
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("❌ عملیات دانلود لغو شد.")
+
+# ---------- تابع اصلی ----------
+def main():
+    logger.info("🚀 ربات در حال اجراست...")
+
+    # اطمینان از وجود پوشه دانلود
+    os.makedirs("downloads", exist_ok=True)
+
+    # اتصال کلاینت تلگرام
+    client.start()
+
+    # راه‌اندازی ربات
+    app = Application.builder().token(TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_link))
+
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__":
+    main()
